@@ -5,6 +5,16 @@ from ..representations.mesh import Mesh, MeshWithVoxel, MeshWithPbrMaterial, Tex
 import torch.nn.functional as F
 
 
+def _require_nvdiffrast(feature: str):
+    try:
+        return __import__('nvdiffrast.torch', fromlist=['__name__'])
+    except ImportError as exc:
+        raise RuntimeError(
+            f"{feature} requires `nvdiffrast`. "
+            "This renderer is optional on ROCm because nvdiffrast is NVIDIA-specific."
+        ) from exc
+
+
 def intrinsics_to_projection(
         intrinsics: torch.Tensor,
         near: float,
@@ -42,7 +52,7 @@ class MeshRenderer:
         """
     def __init__(self, rendering_options={}, device='cuda'):
         if 'dr' not in globals():
-            import nvdiffrast.torch as dr
+            dr = _require_nvdiffrast('Mesh rendering')
         
         self.rendering_options = edict({
             "resolution": None,
@@ -82,7 +92,7 @@ class MeshRenderer:
                 mask (torch.Tensor): [H, W] rendered mask image
         """
         if 'dr' not in globals():
-            import nvdiffrast.torch as dr
+            dr = _require_nvdiffrast('Mesh rendering')
             
         resolution = self.rendering_options["resolution"]
         near = self.rendering_options["near"]

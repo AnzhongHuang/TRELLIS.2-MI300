@@ -6,9 +6,18 @@ import cv2
 from PIL import Image
 import trimesh
 import trimesh.visual
-from flex_gemm.ops.grid_sample import grid_sample_3d
-import nvdiffrast.torch as dr
-import cumesh
+
+
+def _require_optional_dependency(module_name: str, feature: str):
+    try:
+        module = __import__(module_name, fromlist=['__name__'])
+    except ImportError as exc:
+        raise RuntimeError(
+            f"{feature} requires optional dependency `{module_name}`. "
+            "On ROCm, install only the accelerators that are available for your stack, "
+            "or avoid GLB baking / rendering features that depend on NVIDIA-only libraries."
+        ) from exc
+    return module
 
 
 def to_glb(
@@ -57,6 +66,35 @@ def to_glb(
         verbose: whether to print verbose messages
         use_tqdm: whether to use tqdm to display progress bar
     """
+    try:
+        flex_grid_sample = _require_optional_dependency('flex_gemm.ops.grid_sample', 'GLB texture baking').grid_sample_3d
+        dr = _require_optional_dependency('nvdiffrast.torch', 'GLB texture baking')
+        cumesh = _require_optional_dependency('cumesh', 'GLB mesh cleanup')
+    except RuntimeError:
+        from .postprocess_cpu import to_glb_cpu
+
+        return to_glb_cpu(
+            vertices=vertices,
+            faces=faces,
+            attr_volume=attr_volume,
+            coords=coords,
+            attr_layout=attr_layout,
+            aabb=aabb,
+            voxel_size=voxel_size,
+            grid_size=grid_size,
+            decimation_target=decimation_target,
+            texture_size=texture_size,
+            remesh=remesh,
+            remesh_band=remesh_band,
+            remesh_project=remesh_project,
+            mesh_cluster_threshold_cone_half_angle_rad=mesh_cluster_threshold_cone_half_angle_rad,
+            mesh_cluster_refine_iterations=mesh_cluster_refine_iterations,
+            mesh_cluster_global_iterations=mesh_cluster_global_iterations,
+            mesh_cluster_smooth_strength=mesh_cluster_smooth_strength,
+            verbose=verbose,
+            use_tqdm=use_tqdm,
+        )
+
     # --- Input Normalization (AABB, Voxel Size, Grid Size) ---
     if isinstance(aabb, (list, tuple)):
         aabb = np.array(aabb)
@@ -257,7 +295,7 @@ def to_glb(
     
     # Trilinear sampling from the attribute volume (Color, Material props)
     attrs = torch.zeros(texture_size, texture_size, attr_volume.shape[1], device='cuda')
-    attrs[mask] = grid_sample_3d(
+    attrs[mask] = flex_grid_sample(
         attr_volume,
         torch.cat([torch.zeros_like(coords[:, :1]), coords], dim=-1),
         shape=torch.Size([1, attr_volume.shape[1], *grid_size.tolist()]),

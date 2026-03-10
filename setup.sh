@@ -77,7 +77,7 @@ if [ "$NEW_ENV" = true ] ; then
 fi
 
 if [ "$BASIC" = true ] ; then
-    pip install imageio imageio-ffmpeg tqdm easydict opencv-python-headless ninja trimesh transformers gradio==6.0.1 tensorboard pandas lpips zstandard
+    pip install imageio imageio-ffmpeg tqdm easydict opencv-python-headless ninja trimesh transformers gradio==6.0.1 tensorboard pandas lpips zstandard scipy fast-simplification xatlas
     pip install git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8
     sudo apt install -y libjpeg-dev
     pip install pillow-simd
@@ -88,12 +88,12 @@ if [ "$FLASHATTN" = true ] ; then
     if [ "$PLATFORM" = "cuda" ] ; then
         pip install flash-attn==2.7.3
     elif [ "$PLATFORM" = "hip" ] ; then
-        echo "[FLASHATTN] Prebuilt binaries not found. Building from source..."
+        echo "[FLASHATTN] Prebuilt binaries not found. Building ROCm fork from source..."
         mkdir -p /tmp/extensions
         git clone --recursive https://github.com/ROCm/flash-attention.git /tmp/extensions/flash-attention
         cd /tmp/extensions/flash-attention
         git checkout tags/v2.7.3-cktile
-        GPU_ARCHS=gfx942 python setup.py install #MI300 series
+        GPU_ARCHS=${GPU_ARCHS:-native} python setup.py install
         cd $WORKDIR
     else
         echo "[FLASHATTN] Unsupported platform: $PLATFORM"
@@ -105,6 +105,13 @@ if [ "$NVDIFFRAST" = true ] ; then
         mkdir -p /tmp/extensions
         git clone -b v0.4.0 https://github.com/NVlabs/nvdiffrast.git /tmp/extensions/nvdiffrast
         pip install /tmp/extensions/nvdiffrast --no-build-isolation
+    elif [ "$PLATFORM" = "hip" ] ; then
+        mkdir -p /tmp/extensions
+        rm -rf /tmp/extensions/TRELLIS-AMD
+        git clone https://github.com/CalebisGross/TRELLIS-AMD /tmp/extensions/TRELLIS-AMD
+        git -C /tmp/extensions/TRELLIS-AMD checkout 96fdc3c3ce7a24e1956ad2714b4235b1550bd839
+        git -C /tmp/extensions/TRELLIS-AMD apply "$WORKDIR/rocm_ports/nvdiffrast_hip_gfx942.patch"
+        pip install /tmp/extensions/TRELLIS-AMD/extensions/nvdiffrast-hip --no-build-isolation
     else
         echo "[NVDIFFRAST] Unsupported platform: $PLATFORM"
     fi
@@ -121,9 +128,15 @@ if [ "$NVDIFFREC" = true ] ; then
 fi
 
 if [ "$CUMESH" = true ] ; then
-    mkdir -p /tmp/extensions
-    git clone https://github.com/JeffreyXiang/CuMesh.git /tmp/extensions/CuMesh --recursive
-    pip install /tmp/extensions/CuMesh --no-build-isolation
+    if [ "$PLATFORM" = "cuda" ] ; then
+        mkdir -p /tmp/extensions
+        git clone https://github.com/JeffreyXiang/CuMesh.git /tmp/extensions/CuMesh --recursive
+        pip install /tmp/extensions/CuMesh --no-build-isolation
+    elif [ "$PLATFORM" = "hip" ] ; then
+        BUILD_TARGET=rocm pip install "./rocm_ports/CuMesh" --no-build-isolation
+    else
+        echo "[CUMESH] Unsupported platform: $PLATFORM"
+    fi
 fi
 
 if [ "$FLEXGEMM" = true ] ; then
@@ -135,5 +148,9 @@ fi
 if [ "$OVOXEL" = true ] ; then
     mkdir -p /tmp/extensions
     cp -r o-voxel /tmp/extensions/o-voxel
-    pip install /tmp/extensions/o-voxel --no-build-isolation
+    if [ "$PLATFORM" = "hip" ] ; then
+        BUILD_TARGET=rocm pip install /tmp/extensions/o-voxel --no-build-isolation
+    else
+        pip install /tmp/extensions/o-voxel --no-build-isolation
+    fi
 fi

@@ -1,0 +1,788 @@
+diff --git a/extensions/nvdiffrast-hip/csrc/common/hipraster/impl/BinRaster.inl b/extensions/nvdiffrast-hip/csrc/common/hipraster/impl/BinRaster.inl
+index 39adc0e..be1e654 100644
+--- a/extensions/nvdiffrast-hip/csrc/common/hipraster/impl/BinRaster.inl
++++ b/extensions/nvdiffrast-hip/csrc/common/hipraster/impl/BinRaster.inl
+@@ -37,6 +37,17 @@ __device__ __inline__ void binRasterImpl(const CRParams p)
+     if (atomics.numSubtris > p.maxSubtris)
+         return;
+ 
++    if (p.debugBinPhaseLimit == -1)
++    {
++        if (blockIdx.x == 0 && blockIdx.z == 0 && threadIdx.x == 0 && threadIdx.y == 0)
++        {
++            atomics.binCounter = 1234;
++            if (p.numBins > 0)
++                binFirstSeg[0] = -123;
++        }
++        return;
++    }
++
+     // per-thread state
+     int thrInBlock = threadIdx.x + threadIdx.y * 32;
+     int batchPos = 0;
+@@ -95,42 +106,14 @@ __device__ __inline__ void binRasterImpl(const CRParams p)
+                     s_broadcast[threadIdx.y + 16] = myIdx + num;
+                 __syncthreads();
+ 
+-                // cumulative sum of per-warp subtriangle counts
+-                // Note: cannot have more than 32 warps or this needs to sync between each step.
+-                bool act = (thrInBlock < CR_BIN_WARPS);
+-                U32 actMask = __ballot_sync(~0u, act);
+-                if (threadIdx.y == 0 && act)
++                // On ROCm, avoid masked __syncwarp() patterns here and use a
++                // single-thread prefix sum instead.
++                if (thrInBlock == 0)
+                 {
+-                    volatile U32* ptr = &s_broadcast[thrInBlock + 16];
+-                    U32 val = *ptr;
+-                    #if (CR_BIN_WARPS > 1)
+-                        val += ptr[-1]; __syncwarp(actMask);
+-                        *ptr = val;     __syncwarp(actMask);
+-                    #endif
+-                    #if (CR_BIN_WARPS > 2)
+-                        val += ptr[-2]; __syncwarp(actMask);
+-                        *ptr = val;     __syncwarp(actMask);
+-                    #endif
+-                    #if (CR_BIN_WARPS > 4)
+-                        val += ptr[-4]; __syncwarp(actMask);
+-                        *ptr = val;     __syncwarp(actMask);
+-                    #endif
+-                    #if (CR_BIN_WARPS > 8)
+-                        val += ptr[-8]; __syncwarp(actMask);
+-                        *ptr = val;     __syncwarp(actMask);
+-                    #endif
+-                    #if (CR_BIN_WARPS > 16)
+-                        val += ptr[-16]; __syncwarp(actMask);
+-                        *ptr = val;      __syncwarp(actMask);
+-                    #endif
+-
+-                    // initially assume that we consume everything
+-                    // only last active thread does the writes
+-                    if (threadIdx.x == CR_BIN_WARPS - 1)
+-                    {
+-                        s_batchPos = batchPos + CR_BIN_WARPS * 32;
+-                        s_bufCount = bufCount + val;
+-                    }
++                    for (int i = 1; i < CR_BIN_WARPS; ++i)
++                        s_broadcast[i + 16] += s_broadcast[i + 15];
++                    s_batchPos = batchPos + CR_BIN_WARPS * 32;
++                    s_bufCount = bufCount + s_broadcast[CR_BIN_WARPS + 15];
+                 }
+                 __syncthreads();
+ 
+@@ -170,6 +153,9 @@ __device__ __inline__ void binRasterImpl(const CRParams p)
+                 bufCount = s_bufCount;
+             }
+ 
++            if (p.debugBinPhaseLimit == 1)
++                return;
++
+             // make every warp clear its output buffers
+             for (int i=threadIdx.x; i < p.numBins; i += 32)
+                 s_outMask[threadIdx.y][i] = 0;
+@@ -213,7 +199,7 @@ __device__ __inline__ void binRasterImpl(const CRParams p)
+                 hiy = add_clamp_0_x((v0y + max_max(d01y, 0, d02y)) >> binLog, 0, p.heightBins - 1);
+ 
+                 U32 bit = 1 << threadIdx.x;
+-#if __CUDA_ARCH__ >= 700
++#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700) && !defined(__HIP_PLATFORM_AMD__)
+                 bool multi = (hix != lox || hiy != loy);
+                 if (!__any_sync(hasTriMask, multi))
+                 {
+@@ -275,6 +261,9 @@ __device__ __inline__ void binRasterImpl(const CRParams p)
+             // ensure that out masks are done
+             __syncthreads();
+ 
++            if (p.debugBinPhaseLimit == 2)
++                return;
++
+             int overIndex = -1;
+             bool act = (thrInBlock < p.numBins);
+             U32 actMask = __ballot_sync(~0u, act);
+@@ -297,11 +286,8 @@ __device__ __inline__ void binRasterImpl(const CRParams p)
+                 U32 ovrMask = __ballot_sync(actMask, ovr);
+                 if (ovr)
+                 {
+-                    overIndex = __popc(ovrMask & getLaneMaskLt());
+-                    if (overIndex == 0)
+-                        s_broadcast[threadIdx.y + 16] = atomicAdd((U32*)&s_overTotal, __popc(ovrMask));
+-                    __syncwarp(ovrMask);
+-                    overIndex += s_broadcast[threadIdx.y + 16];
++                    CR_UNREF(ovrMask);
++                    overIndex = atomicAdd((U32*)&s_overTotal, 1u);
+                     s_overIndex[thrInBlock] = overIndex;
+                 }
+             }
+@@ -309,6 +295,9 @@ __device__ __inline__ void binRasterImpl(const CRParams p)
+             // sync after overTotal is ready
+             __syncthreads();
+ 
++            if (p.debugBinPhaseLimit == 3)
++                return;
++
+             // at least one segment overflowed => allocate segments
+             U32 overTotal = s_overTotal;
+             U32 allocBase = 0;
+@@ -400,9 +389,15 @@ __device__ __inline__ void binRasterImpl(const CRParams p)
+             bufCount -= count;
+             bufIndex += count;
+             bufIndex &= CR_ARRAY_SIZE(s_triBuf)-1;
++
++            if (p.debugBinPhaseLimit == 4)
++                return;
+         }
+         while (bufCount > 0 || batchPos < batchEnd);
+ 
++        if (p.debugBinPhaseLimit == 5)
++            return;
++
+         // flush all bins
+         if (thrInBlock < p.numBins)
+         {
+@@ -419,6 +414,9 @@ __device__ __inline__ void binRasterImpl(const CRParams p)
+     // output totals
+     if (thrInBlock < p.numBins)
+         binTotal[(thrInBlock << CR_BIN_STREAMS_LOG2) + blockIdx.x] = s_outTotal[thrInBlock];
++
++    if (p.debugBinPhaseLimit == 6)
++        return;
+ }
+ 
+ //------------------------------------------------------------------------
+diff --git a/extensions/nvdiffrast-hip/csrc/common/hipraster/impl/PrivateDefs.hpp b/extensions/nvdiffrast-hip/csrc/common/hipraster/impl/PrivateDefs.hpp
+index ed37d8e..4c5925d 100644
+--- a/extensions/nvdiffrast-hip/csrc/common/hipraster/impl/PrivateDefs.hpp
++++ b/extensions/nvdiffrast-hip/csrc/common/hipraster/impl/PrivateDefs.hpp
+@@ -107,6 +107,7 @@ struct CRParams
+     S32         deferredClear;      // 1 = Clear framebuffer before rendering triangles.
+     U32         clearColor;
+     U32         clearDepth;
++    S32         debugBinPhaseLimit; // ROCm debug helper: return from BinRaster after a synchronized phase.
+ 
+     // These are uniform across batch.
+ 
+diff --git a/extensions/nvdiffrast-hip/csrc/common/hipraster/impl/RasterImpl.cpp b/extensions/nvdiffrast-hip/csrc/common/hipraster/impl/RasterImpl.cpp
+index 4180f20..6a15e7b 100644
+--- a/extensions/nvdiffrast-hip/csrc/common/hipraster/impl/RasterImpl.cpp
++++ b/extensions/nvdiffrast-hip/csrc/common/hipraster/impl/RasterImpl.cpp
+@@ -13,6 +13,8 @@
+ #include "../../hipraster/impl/PrivateDefs.hpp"
+ #include "../../hipraster/impl/RasterImpl.hpp"
+ #include <hip/hip_runtime.h>
++#include <cstdio>
++#include <cstdlib>
+ 
+ using namespace CR;
+ using std::max;
+@@ -26,6 +28,314 @@ void binRasterKernel(const CRParams p);
+ void coarseRasterKernel(const CRParams p);
+ void fineRasterKernel(const CRParams p);
+ 
++namespace {
++
++bool nvdrRocmDebugSyncEnabled() {
++  const char *value = std::getenv("NVDR_ROCM_DEBUG_SYNC");
++  return value && value[0] && value[0] != '0';
++}
++
++bool nvdrRocmDebugDumpEnabled() {
++  const char *value = std::getenv("NVDR_ROCM_DEBUG_DUMP");
++  return value && value[0] && value[0] != '0';
++}
++
++bool nvdrRocmPrintAfterBinEnabled() {
++  const char *value = std::getenv("NVDR_ROCM_PRINT_AFTER_BIN");
++  return value && value[0] && value[0] != '0';
++}
++
++int nvdrRocmStageLimit() {
++  const char *value = std::getenv("NVDR_ROCM_STAGE_LIMIT");
++  return value ? std::atoi(value) : 0;
++}
++
++int nvdrRocmBinPhaseLimit() {
++  const char *value = std::getenv("NVDR_ROCM_BIN_PHASE_LIMIT");
++  if (value && value[0])
++    return std::atoi(value);
++
++  // On ROCm the explicit phase-6 return path has been more stable than
++  // falling through the natural kernel epilogue after binTotal writes.
++  return 6;
++}
++
++bool nvdrRocmDebugStageSync(hipStream_t stream, const char *stageName, int stageId) {
++  const bool debugSync = nvdrRocmDebugSyncEnabled();
++  const int stageLimit = nvdrRocmStageLimit();
++  const bool forceSync = true;
++  const bool logSync = debugSync || (stageLimit >= stageId);
++  if (!forceSync && !logSync)
++    return false;
++
++  hipError_t err = hipStreamSynchronize(stream);
++  TORCH_CHECK(err == hipSuccess, "ROCm debug sync failed after ", stageName, ": ", hipGetErrorString(err));
++
++  if (logSync) {
++    std::fprintf(stderr, "[nvdiffrast][rocm] stage_ok=%s limit=%d\n", stageName, stageLimit);
++    std::fflush(stderr);
++  }
++  return logSync && stageLimit == stageId;
++}
++
++void nvdrRocmDebugDumpSetup(void *triSubtrisPtr, size_t triSubtrisSize, void *triHeaderPtr,
++                            size_t triHeaderSize, void *triDataPtr, size_t triDataSize) {
++  if (!nvdrRocmDebugDumpEnabled())
++    return;
++
++  U8 triSubtrisHost[8] = {};
++  const size_t subtriBytes = min((size_t)8, triSubtrisSize);
++  if (subtriBytes)
++    hipMemcpy(triSubtrisHost, triSubtrisPtr, subtriBytes, hipMemcpyDeviceToHost);
++
++  U32 triHeaderHost[4] = {};
++  const size_t triHeaderBytes = min(sizeof(triHeaderHost), triHeaderSize);
++  if (triHeaderBytes)
++    hipMemcpy(triHeaderHost, triHeaderPtr, triHeaderBytes, hipMemcpyDeviceToHost);
++
++  U32 triDataHost[4] = {};
++  const size_t triDataBytes = min(sizeof(triDataHost), triDataSize);
++  if (triDataBytes)
++    hipMemcpy(triDataHost, triDataPtr, triDataBytes, hipMemcpyDeviceToHost);
++
++  std::fprintf(stderr,
++               "[nvdiffrast][rocm] dump_setup triSubtris=%u,%u,%u,%u triHeader=%08x,%08x,%08x,%08x triData=%08x,%08x,%08x,%08x\n",
++               (unsigned)triSubtrisHost[0], (unsigned)triSubtrisHost[1],
++               (unsigned)triSubtrisHost[2], (unsigned)triSubtrisHost[3],
++               triHeaderHost[0], triHeaderHost[1], triHeaderHost[2], triHeaderHost[3],
++               triDataHost[0], triDataHost[1], triDataHost[2], triDataHost[3]);
++  std::fflush(stderr);
++}
++
++void nvdrRocmDebugDumpAtomics(void *atomicsPtr, size_t atomicsSize, const char *label) {
++  if (!nvdrRocmDebugDumpEnabled() || atomicsSize < sizeof(CRAtomics))
++    return;
++
++  CRAtomics atomicsHost = {};
++  hipMemcpy(&atomicsHost, atomicsPtr, sizeof(CRAtomics), hipMemcpyDeviceToHost);
++
++  std::fprintf(stderr,
++               "[nvdiffrast][rocm] dump_%s atomics numSubtris=%d binCounter=%d numBinSegs=%d coarseCounter=%d numTileSegs=%d numActiveTiles=%d fineCounter=%d\n",
++               label, atomicsHost.numSubtris, atomicsHost.binCounter, atomicsHost.numBinSegs,
++               atomicsHost.coarseCounter, atomicsHost.numTileSegs, atomicsHost.numActiveTiles,
++               atomicsHost.fineCounter);
++  std::fflush(stderr);
++}
++
++void nvdrRocmDebugDumpBin(void *binTotalPtr, size_t binTotalSize, void *binFirstSegPtr,
++                          size_t binFirstSegSize, void *binSegCountPtr, size_t binSegCountSize,
++                          void *binSegDataPtr, size_t binSegDataSize) {
++  if (!nvdrRocmDebugDumpEnabled())
++    return;
++
++  S32 binTotalHost[CR_BIN_STREAMS_SIZE] = {};
++  const size_t binTotalBytes = min(sizeof(binTotalHost), binTotalSize);
++  if (binTotalBytes)
++    hipMemcpy(binTotalHost, binTotalPtr, binTotalBytes, hipMemcpyDeviceToHost);
++
++  S32 binFirstSegHost[CR_BIN_STREAMS_SIZE] = {};
++  const size_t binFirstSegBytes = min(sizeof(binFirstSegHost), binFirstSegSize);
++  if (binFirstSegBytes)
++    hipMemcpy(binFirstSegHost, binFirstSegPtr, binFirstSegBytes, hipMemcpyDeviceToHost);
++
++  S32 binSegCountHost[8] = {};
++  const size_t binSegCountBytes = min(sizeof(binSegCountHost), binSegCountSize);
++  if (binSegCountBytes)
++    hipMemcpy(binSegCountHost, binSegCountPtr, binSegCountBytes, hipMemcpyDeviceToHost);
++
++  S32 binSegDataHost[8] = {};
++  const size_t binSegDataBytes = min(sizeof(binSegDataHost), binSegDataSize);
++  if (binSegDataBytes)
++    hipMemcpy(binSegDataHost, binSegDataPtr, binSegDataBytes, hipMemcpyDeviceToHost);
++
++  int bin0TotalSum = 0;
++  int firstActiveStream = -1;
++  for (int i = 0; i < CR_BIN_STREAMS_SIZE; ++i) {
++    bin0TotalSum += binTotalHost[i];
++    if (firstActiveStream == -1 && (binTotalHost[i] != 0 || binFirstSegHost[i] != -1))
++      firstActiveStream = i;
++  }
++
++  std::fprintf(stderr,
++               "[nvdiffrast][rocm] dump_bin bin0TotalSum=%d firstActiveStream=%d binTotal0=%d,%d,%d,%d,%d,%d,%d,%d firstSeg0=%d,%d,%d,%d,%d,%d,%d,%d segCount=%d,%d,%d,%d segData=%d,%d,%d,%d\n",
++               bin0TotalSum, firstActiveStream, binTotalHost[0], binTotalHost[1],
++               binTotalHost[2], binTotalHost[3], binTotalHost[4], binTotalHost[5],
++               binTotalHost[6], binTotalHost[7], binFirstSegHost[0], binFirstSegHost[1],
++               binFirstSegHost[2], binFirstSegHost[3], binFirstSegHost[4], binFirstSegHost[5],
++               binFirstSegHost[6], binFirstSegHost[7], binSegCountHost[0], binSegCountHost[1],
++               binSegCountHost[2], binSegCountHost[3], binSegDataHost[0], binSegDataHost[1],
++               binSegDataHost[2], binSegDataHost[3]);
++  std::fflush(stderr);
++}
++
++void nvdrRocmDebugDumpCoarse(void *activeTilesPtr, size_t activeTilesSize, void *tileFirstSegPtr,
++                             size_t tileFirstSegSize, void *tileSegCountPtr,
++                             size_t tileSegCountSize) {
++  if (!nvdrRocmDebugDumpEnabled())
++    return;
++
++  S32 activeTilesHost[8] = {};
++  const size_t activeTilesBytes = min(sizeof(activeTilesHost), activeTilesSize);
++  if (activeTilesBytes)
++    hipMemcpy(activeTilesHost, activeTilesPtr, activeTilesBytes, hipMemcpyDeviceToHost);
++
++  S32 tileFirstSegHost[8] = {};
++  const size_t tileFirstSegBytes = min(sizeof(tileFirstSegHost), tileFirstSegSize);
++  if (tileFirstSegBytes)
++    hipMemcpy(tileFirstSegHost, tileFirstSegPtr, tileFirstSegBytes, hipMemcpyDeviceToHost);
++
++  S32 tileSegCountHost[8] = {};
++  const size_t tileSegCountBytes = min(sizeof(tileSegCountHost), tileSegCountSize);
++  if (tileSegCountBytes)
++    hipMemcpy(tileSegCountHost, tileSegCountPtr, tileSegCountBytes, hipMemcpyDeviceToHost);
++
++  std::fprintf(stderr,
++               "[nvdiffrast][rocm] dump_coarse activeTiles=%d,%d,%d,%d firstSeg=%d,%d,%d,%d segCount=%d,%d,%d,%d\n",
++               activeTilesHost[0], activeTilesHost[1], activeTilesHost[2], activeTilesHost[3],
++               tileFirstSegHost[0], tileFirstSegHost[1], tileFirstSegHost[2], tileFirstSegHost[3],
++               tileSegCountHost[0], tileSegCountHost[1], tileSegCountHost[2], tileSegCountHost[3]);
++  std::fflush(stderr);
++}
++
++void nvdrRocmDebugDumpSurface(void *colorBufferPtr, size_t colorBytes, void *depthBufferPtr,
++                              size_t depthBytes) {
++  if (!nvdrRocmDebugDumpEnabled())
++    return;
++
++  U32 colorHost[8] = {};
++  const size_t colorCopyBytes = min(sizeof(colorHost), colorBytes);
++  if (colorCopyBytes)
++    hipMemcpy(colorHost, colorBufferPtr, colorCopyBytes, hipMemcpyDeviceToHost);
++
++  U32 depthHost[8] = {};
++  const size_t depthCopyBytes = min(sizeof(depthHost), depthBytes);
++  if (depthCopyBytes)
++    hipMemcpy(depthHost, depthBufferPtr, depthCopyBytes, hipMemcpyDeviceToHost);
++
++  std::fprintf(stderr,
++               "[nvdiffrast][rocm] dump_surface color=%08x,%08x,%08x,%08x depth=%08x,%08x,%08x,%08x\n",
++               colorHost[0], colorHost[1], colorHost[2], colorHost[3], depthHost[0],
++               depthHost[1], depthHost[2], depthHost[3]);
++  std::fflush(stderr);
++}
++
++void nvdrRocmSetupVisibilityReadback(void *triSubtrisPtr, size_t triSubtrisSize, void *triHeaderPtr,
++                                     size_t triHeaderSize, void *triDataPtr, size_t triDataSize,
++                                     void *atomicsPtr, size_t atomicsSize) {
++#if defined(__HIP_PLATFORM_AMD__)
++  U8 triSubtrisHost[8] = {};
++  const size_t subtriBytes = min((size_t)8, triSubtrisSize);
++  if (subtriBytes)
++    hipMemcpy(triSubtrisHost, triSubtrisPtr, subtriBytes, hipMemcpyDeviceToHost);
++
++  U32 triHeaderHost[4] = {};
++  const size_t triHeaderBytes = min(sizeof(triHeaderHost), triHeaderSize);
++  if (triHeaderBytes)
++    hipMemcpy(triHeaderHost, triHeaderPtr, triHeaderBytes, hipMemcpyDeviceToHost);
++
++  U32 triDataHost[4] = {};
++  const size_t triDataBytes = min(sizeof(triDataHost), triDataSize);
++  if (triDataBytes)
++    hipMemcpy(triDataHost, triDataPtr, triDataBytes, hipMemcpyDeviceToHost);
++
++  CRAtomics atomicsProbe = {};
++  if (atomicsSize >= sizeof(atomicsProbe))
++    hipMemcpy(&atomicsProbe, atomicsPtr, sizeof(atomicsProbe), hipMemcpyDeviceToHost);
++#else
++  CR_UNREF(triSubtrisPtr); CR_UNREF(triSubtrisSize); CR_UNREF(triHeaderPtr); CR_UNREF(triHeaderSize);
++  CR_UNREF(triDataPtr); CR_UNREF(triDataSize); CR_UNREF(atomicsPtr); CR_UNREF(atomicsSize);
++#endif
++}
++
++void nvdrRocmBinVisibilityReadback(void *binTotalPtr, size_t binTotalSize, void *binFirstSegPtr,
++                                   size_t binFirstSegSize, void *binSegCountPtr,
++                                   size_t binSegCountSize, void *binSegDataPtr,
++                                   size_t binSegDataSize, void *atomicsPtr, size_t atomicsSize) {
++#if defined(__HIP_PLATFORM_AMD__)
++  S32 binTotalHost[CR_BIN_STREAMS_SIZE] = {};
++  const size_t binTotalBytes = min(sizeof(binTotalHost), binTotalSize);
++  if (binTotalBytes)
++    hipMemcpy(binTotalHost, binTotalPtr, binTotalBytes, hipMemcpyDeviceToHost);
++
++  S32 binFirstSegHost[CR_BIN_STREAMS_SIZE] = {};
++  const size_t binFirstSegBytes = min(sizeof(binFirstSegHost), binFirstSegSize);
++  if (binFirstSegBytes)
++    hipMemcpy(binFirstSegHost, binFirstSegPtr, binFirstSegBytes, hipMemcpyDeviceToHost);
++
++  S32 binSegCountHost[8] = {};
++  const size_t binSegCountBytes = min(sizeof(binSegCountHost), binSegCountSize);
++  if (binSegCountBytes)
++    hipMemcpy(binSegCountHost, binSegCountPtr, binSegCountBytes, hipMemcpyDeviceToHost);
++
++  S32 binSegDataHost[8] = {};
++  const size_t binSegDataBytes = min(sizeof(binSegDataHost), binSegDataSize);
++  if (binSegDataBytes)
++    hipMemcpy(binSegDataHost, binSegDataPtr, binSegDataBytes, hipMemcpyDeviceToHost);
++
++  CRAtomics atomicsProbe = {};
++  if (atomicsSize >= sizeof(atomicsProbe))
++    hipMemcpy(&atomicsProbe, atomicsPtr, sizeof(atomicsProbe), hipMemcpyDeviceToHost);
++#else
++  CR_UNREF(binTotalPtr); CR_UNREF(binTotalSize); CR_UNREF(binFirstSegPtr); CR_UNREF(binFirstSegSize);
++  CR_UNREF(binSegCountPtr); CR_UNREF(binSegCountSize); CR_UNREF(binSegDataPtr); CR_UNREF(binSegDataSize);
++  CR_UNREF(atomicsPtr); CR_UNREF(atomicsSize);
++#endif
++}
++
++void nvdrRocmCoarseVisibilityReadback(void *activeTilesPtr, size_t activeTilesSize,
++                                      void *tileFirstSegPtr, size_t tileFirstSegSize,
++                                      void *tileSegCountPtr, size_t tileSegCountSize,
++                                      void *atomicsPtr, size_t atomicsSize) {
++#if defined(__HIP_PLATFORM_AMD__)
++  S32 activeTilesHost[8] = {};
++  const size_t activeTilesBytes = min(sizeof(activeTilesHost), activeTilesSize);
++  if (activeTilesBytes)
++    hipMemcpy(activeTilesHost, activeTilesPtr, activeTilesBytes, hipMemcpyDeviceToHost);
++
++  S32 tileFirstSegHost[8] = {};
++  const size_t tileFirstSegBytes = min(sizeof(tileFirstSegHost), tileFirstSegSize);
++  if (tileFirstSegBytes)
++    hipMemcpy(tileFirstSegHost, tileFirstSegPtr, tileFirstSegBytes, hipMemcpyDeviceToHost);
++
++  S32 tileSegCountHost[8] = {};
++  const size_t tileSegCountBytes = min(sizeof(tileSegCountHost), tileSegCountSize);
++  if (tileSegCountBytes)
++    hipMemcpy(tileSegCountHost, tileSegCountPtr, tileSegCountBytes, hipMemcpyDeviceToHost);
++
++  CRAtomics atomicsProbe = {};
++  if (atomicsSize >= sizeof(atomicsProbe))
++    hipMemcpy(&atomicsProbe, atomicsPtr, sizeof(atomicsProbe), hipMemcpyDeviceToHost);
++#else
++  CR_UNREF(activeTilesPtr); CR_UNREF(activeTilesSize); CR_UNREF(tileFirstSegPtr); CR_UNREF(tileFirstSegSize);
++  CR_UNREF(tileSegCountPtr); CR_UNREF(tileSegCountSize); CR_UNREF(atomicsPtr); CR_UNREF(atomicsSize);
++#endif
++}
++
++void nvdrRocmFineVisibilityReadback(void *colorBufferPtr, size_t colorBufferSize,
++                                    void *depthBufferPtr, size_t depthBufferSize,
++                                    void *atomicsPtr, size_t atomicsSize) {
++#if defined(__HIP_PLATFORM_AMD__)
++  U32 colorHost[8] = {};
++  const size_t colorBytes = min(sizeof(colorHost), colorBufferSize);
++  if (colorBytes)
++    hipMemcpy(colorHost, colorBufferPtr, colorBytes, hipMemcpyDeviceToHost);
++
++  U32 depthHost[8] = {};
++  const size_t depthBytes = min(sizeof(depthHost), depthBufferSize);
++  if (depthBytes)
++    hipMemcpy(depthHost, depthBufferPtr, depthBytes, hipMemcpyDeviceToHost);
++
++  CRAtomics atomicsProbe = {};
++  if (atomicsSize >= sizeof(atomicsProbe))
++    hipMemcpy(&atomicsProbe, atomicsPtr, sizeof(atomicsProbe), hipMemcpyDeviceToHost);
++#else
++  CR_UNREF(colorBufferPtr); CR_UNREF(colorBufferSize); CR_UNREF(depthBufferPtr); CR_UNREF(depthBufferSize);
++  CR_UNREF(atomicsPtr); CR_UNREF(atomicsSize);
++#endif
++}
++
++} // namespace
++
+ //------------------------------------------------------------------------
+ 
+ RasterImpl::RasterImpl(void)
+@@ -319,6 +629,7 @@ void RasterImpl::launchStages(bool instanceMode, bool peel,
+     p.deferredClear = m_deferredClear ? 1 : 0;
+     p.clearColor = m_clearColor;
+     p.clearDepth = CR_DEPTH_MAX;
++    p.debugBinPhaseLimit = nvdrRocmBinPhaseLimit();
+ 
+     p.maxSubtris = m_maxSubtris;
+     p.maxBinSegs = m_maxBinSegs;
+@@ -356,6 +667,15 @@ void RasterImpl::launchStages(bool instanceMode, bool peel,
+     p.imageParamsExtra = (CRImageParams *)m_crImageParamsExtra.getPtr();
+   }
+ 
++  if (nvdrRocmDebugDumpEnabled()) {
++    std::fprintf(stderr,
++                 "[nvdiffrast][rocm] host_params widthBins=%d heightBins=%d numBins=%d widthTiles=%d heightTiles=%d numTiles=%d triCount0=%d binBatch0=%d debugBinPhaseLimit=%d atomicsPtrLo=%08x\n",
++                 p.widthBins, p.heightBins, p.numBins, p.widthTiles, p.heightTiles, p.numTiles,
++                 imageParams[0].triCount, imageParams[0].binBatchSize, p.debugBinPhaseLimit,
++                 (unsigned)((uintptr_t)p.atomics & 0xffffffffu));
++    std::fflush(stderr);
++  }
++
+   // Setup block sizes.
+ 
+   dim3 brBlock(32, CR_BIN_WARPS);
+@@ -377,7 +697,17 @@ void RasterImpl::launchStages(bool instanceMode, bool peel,
+       NVDR_CHECK_CUDA_ERROR(hipLaunchKernel(
+           (void *)triangleSetupKernel, dim3(setupBlocks, 1, m_numImages),
+           dim3(32, CR_SETUP_WARPS), args, 0, stream));
+-      hipDeviceSynchronize();
++      const bool stopAfterSetup = nvdrRocmDebugStageSync(stream, "setup", 1);
++      nvdrRocmDebugDumpSetup(m_triSubtris.getPtr(), m_triSubtris.getSize(),
++                             m_triHeader.getPtr(), m_triHeader.getSize(),
++                             m_triData.getPtr(), m_triData.getSize());
++      nvdrRocmDebugDumpAtomics(m_crAtomics.getPtr(), m_crAtomics.getSize(), "setup");
++      nvdrRocmSetupVisibilityReadback(m_triSubtris.getPtr(), m_triSubtris.getSize(),
++                                     m_triHeader.getPtr(), m_triHeader.getSize(),
++                                     m_triData.getPtr(), m_triData.getSize(),
++                                     m_crAtomics.getPtr(), m_crAtomics.getSize());
++      if (stopAfterSetup)
++        return;
+       std::cerr << "[nvdiffrast] triangleSetupKernel completed" << std::endl;
+     } else {
+       for (int i = 0; i < m_numImages; i++)
+@@ -389,7 +719,17 @@ void RasterImpl::launchStages(bool instanceMode, bool peel,
+       NVDR_CHECK_CUDA_ERROR(
+           hipLaunchKernel((void *)triangleSetupKernel, dim3(setupBlocks, 1, 1),
+                           dim3(32, CR_SETUP_WARPS), args, 0, stream));
+-      hipDeviceSynchronize();
++      const bool stopAfterSetup = nvdrRocmDebugStageSync(stream, "setup", 1);
++      nvdrRocmDebugDumpSetup(m_triSubtris.getPtr(), m_triSubtris.getSize(),
++                             m_triHeader.getPtr(), m_triHeader.getSize(),
++                             m_triData.getPtr(), m_triData.getSize());
++      nvdrRocmDebugDumpAtomics(m_crAtomics.getPtr(), m_crAtomics.getSize(), "setup");
++      nvdrRocmSetupVisibilityReadback(m_triSubtris.getPtr(), m_triSubtris.getSize(),
++                                     m_triHeader.getPtr(), m_triHeader.getSize(),
++                                     m_triData.getPtr(), m_triData.getSize(),
++                                     m_crAtomics.getPtr(), m_crAtomics.getSize());
++      if (stopAfterSetup)
++        return;
+       std::cerr << "[nvdiffrast] triangleSetupKernel completed" << std::endl;
+     }
+ 
+@@ -397,18 +737,58 @@ void RasterImpl::launchStages(bool instanceMode, bool peel,
+     NVDR_CHECK_CUDA_ERROR(hipLaunchKernel(
+         (void *)binRasterKernel, dim3(CR_BIN_STREAMS_SIZE, 1, m_numImages),
+         brBlock, args, 0, stream));
+-    hipDeviceSynchronize();
++    const bool stopAfterBin = nvdrRocmDebugStageSync(stream, "bin", 2);
++    if (nvdrRocmPrintAfterBinEnabled()) {
++      CRAtomics atomicsHost = {};
++      hipMemcpy(&atomicsHost, m_crAtomics.getPtr(), sizeof(CRAtomics), hipMemcpyDeviceToHost);
++      S32 firstSeg = 0;
++      hipMemcpy(&firstSeg, m_binFirstSeg.getPtr(), sizeof(S32), hipMemcpyDeviceToHost);
++      std::fprintf(stderr,
++                   "[nvdiffrast][rocm] after_bin atomics numSubtris=%d binCounter=%d numBinSegs=%d fineCounter=%d firstSeg0=%d\n",
++                   atomicsHost.numSubtris, atomicsHost.binCounter, atomicsHost.numBinSegs,
++                   atomicsHost.fineCounter, firstSeg);
++      std::fflush(stderr);
++    }
++    if (p.debugBinPhaseLimit < 0) {
++      CRAtomics atomicsHost = {};
++      hipMemcpy(&atomicsHost, m_crAtomics.getPtr(), sizeof(CRAtomics), hipMemcpyDeviceToHost);
++      S32 firstSeg = 0;
++      hipMemcpy(&firstSeg, m_binFirstSeg.getPtr(), sizeof(S32), hipMemcpyDeviceToHost);
++      std::fprintf(stderr, "[nvdiffrast][rocm] sentinel_bin atomics.binCounter=%d firstSeg0=%d\n",
++                   atomicsHost.binCounter, firstSeg);
++      std::fflush(stderr);
++    }
++    nvdrRocmDebugDumpAtomics(m_crAtomics.getPtr(), m_crAtomics.getSize(), "bin");
++    nvdrRocmDebugDumpBin(m_binTotal.getPtr(), m_binTotal.getSize(),
++                         m_binFirstSeg.getPtr(), m_binFirstSeg.getSize(),
++                         m_binSegCount.getPtr(), m_binSegCount.getSize(),
++                         m_binSegData.getPtr(), m_binSegData.getSize());
++    nvdrRocmBinVisibilityReadback(m_binTotal.getPtr(), m_binTotal.getSize(),
++                                  m_binFirstSeg.getPtr(), m_binFirstSeg.getSize(),
++                                  m_binSegCount.getPtr(), m_binSegCount.getSize(),
++                                  m_binSegData.getPtr(), m_binSegData.getSize(),
++                                  m_crAtomics.getPtr(), m_crAtomics.getSize());
++    if (stopAfterBin)
++      return;
+     std::cerr << "[nvdiffrast] binRasterKernel completed" << std::endl;
+ 
+-    std::cerr
+-        << "[nvdiffrast] Launching coarseRasterKernel (simplified AMD): SMs="
+-        << m_numSMs << ", blocksPerSM=" << m_numCoarseBlocksPerSM << std::endl;
+-    // AMD HIP FIX: Now uses coarseRasterImplSimple which avoids warp-level sync
++    std::cerr << "[nvdiffrast] Launching coarseRasterKernel: SMs=" << m_numSMs
++              << ", blocksPerSM=" << m_numCoarseBlocksPerSM << std::endl;
+     NVDR_CHECK_CUDA_ERROR(
+         hipLaunchKernel((void *)coarseRasterKernel,
+                         dim3(m_numSMs * m_numCoarseBlocksPerSM, 1, m_numImages),
+                         crBlock, args, 0, stream));
+-    hipDeviceSynchronize();
++    const bool stopAfterCoarse = nvdrRocmDebugStageSync(stream, "coarse", 3);
++    nvdrRocmDebugDumpAtomics(m_crAtomics.getPtr(), m_crAtomics.getSize(), "coarse");
++    nvdrRocmDebugDumpCoarse(m_activeTiles.getPtr(), m_activeTiles.getSize(),
++                            m_tileFirstSeg.getPtr(), m_tileFirstSeg.getSize(),
++                            m_tileSegCount.getPtr(), m_tileSegCount.getSize());
++    nvdrRocmCoarseVisibilityReadback(m_activeTiles.getPtr(), m_activeTiles.getSize(),
++                                     m_tileFirstSeg.getPtr(), m_tileFirstSeg.getSize(),
++                                     m_tileSegCount.getPtr(), m_tileSegCount.getSize(),
++                                     m_crAtomics.getPtr(), m_crAtomics.getSize());
++    if (stopAfterCoarse)
++      return;
+     std::cerr << "[nvdiffrast] coarseRasterKernel completed" << std::endl;
+ 
+     NVDR_CHECK_CUDA_ERROR(hipMemcpyAsync(
+@@ -425,7 +805,15 @@ void RasterImpl::launchStages(bool instanceMode, bool peel,
+                       dim3(m_numSMs * m_numFineBlocksPerSM, 1, m_numImages),
+                       frBlock, args, 0, stream));
+   std::cerr << "[nvdiffrast] Waiting for fineRasterKernel..." << std::endl;
+-  NVDR_CHECK_CUDA_ERROR(hipStreamSynchronize(stream));
++  const bool stopAfterFine = nvdrRocmDebugStageSync(stream, "fine", 4);
++  nvdrRocmDebugDumpAtomics(m_crAtomics.getPtr(), m_crAtomics.getSize(), "fine");
++  nvdrRocmDebugDumpSurface(m_colorBuffer.getPtr(), m_colorBuffer.getSize(),
++                           m_depthBuffer.getPtr(), m_depthBuffer.getSize());
++  nvdrRocmFineVisibilityReadback(m_colorBuffer.getPtr(), m_colorBuffer.getSize(),
++                                 m_depthBuffer.getPtr(), m_depthBuffer.getSize(),
++                                 m_crAtomics.getPtr(), m_crAtomics.getSize());
++  if (stopAfterFine)
++    return;
+   std::cerr
+       << "[nvdiffrast] fineRasterKernel completed - All rasterization done!"
+       << std::endl;
+diff --git a/extensions/nvdiffrast-hip/csrc/common/hipraster/impl/RasterImpl_kernel.hip b/extensions/nvdiffrast-hip/csrc/common/hipraster/impl/RasterImpl_kernel.hip
+index ba675e2..bf1a319 100644
+--- a/extensions/nvdiffrast-hip/csrc/common/hipraster/impl/RasterImpl_kernel.hip
++++ b/extensions/nvdiffrast-hip/csrc/common/hipraster/impl/RasterImpl_kernel.hip
+@@ -1,21 +1,6 @@
+ // !!! This is a file automatically generated by hipify!!!
+ #include "hip/hip_runtime.h"
+ 
+-// HIP/ROCm warp intrinsic compatibility macros
+-// CUDA uses _sync versions that HIP doesn't have
+-#ifndef __ballot_sync
+-#define __ballot_sync(mask, predicate) __ballot(predicate)
+-#endif
+-#ifndef __all_sync
+-#define __all_sync(mask, predicate) __all(predicate)
+-#endif
+-#ifndef __any_sync
+-#define __any_sync(mask, predicate) __any(predicate)
+-#endif
+-#ifndef __syncwarp
+-#define __syncwarp(...) __threadfence_block()
+-#endif
+-
+ // Copyright (c) 2009-2022, NVIDIA CORPORATION.  All rights reserved.
+ //
+ // NVIDIA CORPORATION and its licensors retain all intellectual property
+@@ -48,10 +33,15 @@ namespace CR
+ // Stage entry points.
+ //------------------------------------------------------------------------
+ 
+-__global__ void __launch_bounds__(CR_SETUP_WARPS * 32, CR_SETUP_OPT_BLOCKS)  triangleSetupKernel (const CR::CRParams p)  { CR::triangleSetupImpl(p); }
+-__global__ void __launch_bounds__(CR_BIN_WARPS * 32, 1)                      binRasterKernel     (const CR::CRParams p)  { CR::binRasterImpl(p); }
+-// AMD HIP FIX: Use simplified coarse raster that doesn't use warp-level sync
+-__global__ void __launch_bounds__(CR_COARSE_WARPS * 32, 1)                   coarseRasterKernel  (const CR::CRParams p)  { CR::coarseRasterImplSimple(p); }
+-__global__ void __launch_bounds__(CR_FINE_MAX_WARPS * 32, 1)                 fineRasterKernel    (const CR::CRParams p)  { CR::fineRasterImpl(p); }
++#if defined(__HIP_PLATFORM_AMD__)
++#define NVDR_WAVE32 __attribute__((amdgpu_wavesize(32)))
++#else
++#define NVDR_WAVE32
++#endif
++
++__global__ NVDR_WAVE32 void __launch_bounds__(CR_SETUP_WARPS * 32, CR_SETUP_OPT_BLOCKS)  triangleSetupKernel (const CR::CRParams p)  { CR::triangleSetupImpl(p); }
++__global__ NVDR_WAVE32 void __launch_bounds__(CR_BIN_WARPS * 32, 1)                      binRasterKernel     (const CR::CRParams p)  { CR::binRasterImpl(p); }
++__global__ NVDR_WAVE32 void __launch_bounds__(CR_COARSE_WARPS * 32, 1)                   coarseRasterKernel  (const CR::CRParams p)  { CR::coarseRasterImpl(p); }
++__global__ NVDR_WAVE32 void __launch_bounds__(CR_FINE_MAX_WARPS * 32, 1)                 fineRasterKernel    (const CR::CRParams p)  { CR::fineRasterImpl(p); }
+ 
+ //------------------------------------------------------------------------
+diff --git a/extensions/nvdiffrast-hip/csrc/common/hipraster/impl/Util.inl b/extensions/nvdiffrast-hip/csrc/common/hipraster/impl/Util.inl
+index acd83c2..c17e354 100644
+--- a/extensions/nvdiffrast-hip/csrc/common/hipraster/impl/Util.inl
++++ b/extensions/nvdiffrast-hip/csrc/common/hipraster/impl/Util.inl
+@@ -24,7 +24,84 @@ __device__ __inline__ S64 combineLoHi(S32 lo, S32 hi) {
+   return ((S64)(U32)hi << 32) | (U32)lo;
+ }
+ 
+-// Lane mask functions - HIP provides these
++#ifdef __HIP_PLATFORM_AMD__
++__device__ __inline__ U32 nvdr_flat_thread_idx(void) {
++  return (U32)(threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z));
++}
++
++__device__ __inline__ U32 nvdr_wave_lane(void) {
++  return nvdr_flat_thread_idx() % (U32)warpSize;
++}
++
++__device__ __inline__ U32 nvdr_subwarp_base(void) {
++  return nvdr_wave_lane() & ~31u;
++}
++
++__device__ __inline__ U32 nvdr_logical_lane(void) {
++  return nvdr_wave_lane() & 31u;
++}
++
++__device__ __inline__ unsigned long long nvdr_expand_mask(U32 mask) {
++  return ((unsigned long long)mask) << nvdr_subwarp_base();
++}
++
++__device__ __inline__ U32 nvdr_compact_mask(unsigned long long mask) {
++  return (U32)((mask >> nvdr_subwarp_base()) & 0xffffffffull);
++}
++
++template <class MaskT, class PredT>
++__device__ __inline__ U32 nvdr_ballot_sync(MaskT mask, PredT pred) {
++  return nvdr_compact_mask(::__ballot_sync(nvdr_expand_mask((U32)mask), pred));
++}
++
++__device__ __inline__ void nvdr_syncwarp(void) {
++  ::__syncwarp(nvdr_expand_mask(0xffffffffu));
++}
++
++template <class MaskT>
++__device__ __inline__ void nvdr_syncwarp(MaskT mask) {
++  ::__syncwarp(nvdr_expand_mask((U32)mask));
++}
++
++template <class MaskT, class PredT>
++__device__ __inline__ bool nvdr_any_sync(MaskT mask, PredT pred) {
++  return ::__any_sync(nvdr_expand_mask((U32)mask), pred);
++}
++
++template <class MaskT, class PredT>
++__device__ __inline__ bool nvdr_all_sync(MaskT mask, PredT pred) {
++  return ::__all_sync(nvdr_expand_mask((U32)mask), pred);
++}
++
++template <class MaskT, class T>
++__device__ __inline__ U32 nvdr_match_any_sync(MaskT mask, T value) {
++  return nvdr_compact_mask((unsigned long long)::__match_any_sync(nvdr_expand_mask((U32)mask), value));
++}
++
++#undef __ballot_sync
++#undef __syncwarp
++#undef __any_sync
++#undef __all_sync
++#undef __match_any_sync
++#define __ballot_sync(mask, pred) nvdr_ballot_sync((mask), (pred))
++#define __syncwarp(...) nvdr_syncwarp(__VA_ARGS__)
++#define __any_sync(mask, pred) nvdr_any_sync((mask), (pred))
++#define __all_sync(mask, pred) nvdr_all_sync((mask), (pred))
++#define __match_any_sync(mask, value) nvdr_match_any_sync((mask), (value))
++
++__device__ __inline__ U32 getLaneMaskLt(void) {
++  U32 lane = nvdr_logical_lane();
++  return lane ? ((1u << lane) - 1u) : 0u;
++}
++__device__ __inline__ U32 getLaneMaskLe(void) {
++  U32 lane = nvdr_logical_lane();
++  return (lane == 31) ? 0xffffffffu : ((1u << (lane + 1u)) - 1u);
++}
++__device__ __inline__ U32 getLaneMaskGt(void) { return ~getLaneMaskLe(); }
++__device__ __inline__ U32 getLaneMaskGe(void) { return ~getLaneMaskLt(); }
++__device__ __inline__ int findLeadingOne(U32 v) { return v ? (31 - __clz(v)) : -1; }
++__device__ __inline__ bool singleLane(void) { return nvdr_logical_lane() == 0; }
++#else
+ __device__ __inline__ U32 getLaneMaskLt(void) { return __lanemask_lt(); }
+ __device__ __inline__ U32 getLaneMaskLe(void) {
+   int lane = __lane_id();
+@@ -32,14 +109,13 @@ __device__ __inline__ U32 getLaneMaskLe(void) {
+ }
+ __device__ __inline__ U32 getLaneMaskGt(void) { return ~getLaneMaskLe(); }
+ __device__ __inline__ U32 getLaneMaskGe(void) { return ~__lanemask_lt(); }
+-
+-// Bit operations - use HIP/standard functions
+ __device__ __inline__ int findLeadingOne(U32 v) {
+   return v == 0 ? -1 : (31 - __clz(v));
+ }
+ __device__ __inline__ bool singleLane(void) {
+   return (__ballot(true) & getLaneMaskLt()) == 0;
+ }
++#endif
+ 
+ // Type conversion functions - portable implementations
+ __device__ __inline__ S32 f32_to_s32_sat(F32 a) {

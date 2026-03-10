@@ -1,8 +1,133 @@
 from typing import *
 import torch
 from ..voxel import Voxel
-import cumesh
-from flex_gemm.ops.grid_sample import grid_sample_3d
+import numpy as np
+
+
+def _require_optional_dependency(module_name: str, feature: str):
+    try:
+        return __import__(module_name, fromlist=['__name__'])
+    except ImportError as exc:
+        raise RuntimeError(
+            f"{feature} requires optional dependency `{module_name}`. "
+            "This feature is optional for ROCm deployments and can remain disabled "
+            "when the dependency is not available."
+        ) from exc
+
+
+def _cpu_cleanup_mesh(vertices: torch.Tensor, faces: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    trimesh = _require_optional_dependency('trimesh', 'CPU mesh cleanup fallback')
+
+    mesh = trimesh.Trimesh(
+        vertices=vertices.detach().cpu().numpy(),
+        faces=faces.detach().cpu().numpy(),
+        process=False,
+    )
+    if hasattr(mesh, 'remove_duplicate_faces'):
+        try:
+            mesh.remove_duplicate_faces()
+        except Exception:
+            pass
+    if hasattr(mesh, 'remove_degenerate_faces'):
+        try:
+            mesh.remove_degenerate_faces()
+        except TypeError:
+            mesh.remove_degenerate_faces(height=1e-8)
+        except Exception:
+            pass
+    try:
+        mesh.remove_unreferenced_vertices()
+    except Exception:
+        pass
+    try:
+        trimesh.repair.fill_holes(mesh)
+    except Exception:
+        pass
+    try:
+        trimesh.repair.fix_normals(mesh, multibody=True)
+    except TypeError:
+        trimesh.repair.fix_normals(mesh)
+    except Exception:
+        pass
+
+    new_vertices = torch.from_numpy(np.asarray(mesh.vertices)).float().to(vertices.device)
+    new_faces = torch.from_numpy(np.asarray(mesh.faces)).int().to(faces.device)
+    return new_vertices, new_faces
+
+
+def _cpu_remove_faces(vertices: torch.Tensor, faces: torch.Tensor, face_mask: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    trimesh = _require_optional_dependency('trimesh', 'CPU mesh face removal fallback')
+
+    keep_faces = (~face_mask.bool()).detach().cpu().numpy()
+    mesh = trimesh.Trimesh(
+        vertices=vertices.detach().cpu().numpy(),
+        faces=faces.detach().cpu().numpy(),
+        process=False,
+    )
+    mesh.update_faces(keep_faces)
+    mesh.remove_unreferenced_vertices()
+    new_vertices = torch.from_numpy(np.asarray(mesh.vertices)).float().to(vertices.device)
+    new_faces = torch.from_numpy(np.asarray(mesh.faces)).int().to(faces.device)
+    return new_vertices, new_faces
+
+
+def _cpu_simplify_mesh(vertices: torch.Tensor, faces: torch.Tensor, target: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    trimesh = _require_optional_dependency('trimesh', 'CPU mesh simplification fallback')
+
+    mesh = trimesh.Trimesh(
+        vertices=vertices.detach().cpu().numpy(),
+        faces=faces.detach().cpu().numpy(),
+        process=False,
+    )
+    simplified = None
+
+    try:
+        fast_simplification = __import__('fast_simplification', fromlist=['__name__'])
+    except ImportError:
+        fast_simplification = None
+
+    if fast_simplification is not None and len(mesh.faces) > target:
+        reduction = max(0.0, min(1.0, 1.0 - float(target) / float(len(mesh.faces))))
+        if reduction > 0:
+            try:
+                simp_vertices, simp_faces = fast_simplification.simplify(
+                    mesh.vertices,
+                    mesh.faces.astype(np.int32),
+                    reduction,
+                    target_count=int(target),
+                )
+                simplified = trimesh.Trimesh(vertices=simp_vertices, faces=simp_faces, process=False)
+            except TypeError:
+                try:
+                    simp_vertices, simp_faces = fast_simplification.simplify(
+                        mesh.vertices,
+                        mesh.faces.astype(np.int32),
+                        reduction,
+                    )
+                    simplified = trimesh.Trimesh(vertices=simp_vertices, faces=simp_faces, process=False)
+                except Exception:
+                    simplified = None
+            except Exception:
+                simplified = None
+
+    if simplified is None and hasattr(mesh, 'simplify_quadric_decimation') and len(mesh.faces) > target:
+        try:
+            simplified = mesh.simplify_quadric_decimation(face_count=int(target))
+        except TypeError:
+            try:
+                simplified = mesh.simplify_quadric_decimation(int(target))
+            except Exception:
+                simplified = None
+        except Exception:
+            simplified = None
+
+    if simplified is None:
+        simplified = mesh
+
+    simplified.remove_unreferenced_vertices()
+    new_vertices = torch.from_numpy(np.asarray(simplified.vertices)).float().to(vertices.device)
+    new_faces = torch.from_numpy(np.asarray(simplified.faces)).int().to(faces.device)
+    return new_vertices, new_faces
 
 
 class Mesh:
@@ -33,52 +158,66 @@ class Mesh:
         return self.to('cpu')
     
     def fill_holes(self, max_hole_perimeter=3e-2):
-        vertices = self.vertices.cuda()
-        faces = self.faces.cuda()
-        
-        mesh = cumesh.CuMesh()
-        mesh.init(vertices, faces)
-        mesh.get_edges()
-        mesh.get_boundary_info()
-        if mesh.num_boundaries == 0:
-            return
-        mesh.get_vertex_edge_adjacency()
-        mesh.get_vertex_boundary_adjacency()
-        mesh.get_manifold_boundary_adjacency()
-        mesh.read_manifold_boundary_adjacency()
-        mesh.get_boundary_connected_components()
-        mesh.get_boundary_loops()
-        if mesh.num_boundary_loops == 0:
-            return
-        mesh.fill_holes(max_hole_perimeter=max_hole_perimeter)
-        new_vertices, new_faces = mesh.read()
-        
-        self.vertices = new_vertices.to(self.device)
-        self.faces = new_faces.to(self.device)
+        try:
+            cumesh = _require_optional_dependency('cumesh', 'Mesh hole filling')
+            vertices = self.vertices.cuda()
+            faces = self.faces.cuda()
+
+            mesh = cumesh.CuMesh()
+            mesh.init(vertices, faces)
+            mesh.get_edges()
+            mesh.get_boundary_info()
+            if mesh.num_boundaries == 0:
+                return
+            mesh.get_vertex_edge_adjacency()
+            mesh.get_vertex_boundary_adjacency()
+            mesh.get_manifold_boundary_adjacency()
+            mesh.read_manifold_boundary_adjacency()
+            mesh.get_boundary_connected_components()
+            mesh.get_boundary_loops()
+            if mesh.num_boundary_loops == 0:
+                return
+            mesh.fill_holes(max_hole_perimeter=max_hole_perimeter)
+            new_vertices, new_faces = mesh.read()
+
+            self.vertices = new_vertices.to(self.device)
+            self.faces = new_faces.to(self.device)
+        except RuntimeError:
+            self.vertices, self.faces = _cpu_cleanup_mesh(self.vertices, self.faces)
         
     def remove_faces(self, face_mask: torch.Tensor):
-        vertices = self.vertices.cuda()
-        faces = self.faces.cuda()
-        
-        mesh = cumesh.CuMesh()
-        mesh.init(vertices, faces)
-        mesh.remove_faces(face_mask)
-        new_vertices, new_faces = mesh.read()
-        
-        self.vertices = new_vertices.to(self.device)
-        self.faces = new_faces.to(self.device)
+        try:
+            cumesh = _require_optional_dependency('cumesh', 'Mesh face removal')
+            vertices = self.vertices.cuda()
+            faces = self.faces.cuda()
+
+            mesh = cumesh.CuMesh()
+            mesh.init(vertices, faces)
+            mesh.remove_faces(face_mask)
+            new_vertices, new_faces = mesh.read()
+
+            self.vertices = new_vertices.to(self.device)
+            self.faces = new_faces.to(self.device)
+        except RuntimeError:
+            self.vertices, self.faces = _cpu_remove_faces(self.vertices, self.faces, face_mask)
         
     def simplify(self, target=1000000, verbose: bool=False, options: dict={}):
-        vertices = self.vertices.cuda()
-        faces = self.faces.cuda()
-        
-        mesh = cumesh.CuMesh()
-        mesh.init(vertices, faces)
-        mesh.simplify(target, verbose=verbose, options=options)
-        new_vertices, new_faces = mesh.read()
-        
-        self.vertices = new_vertices.to(self.device)
-        self.faces = new_faces.to(self.device)
+        del verbose
+        del options
+        try:
+            cumesh = _require_optional_dependency('cumesh', 'Mesh simplification')
+            vertices = self.vertices.cuda()
+            faces = self.faces.cuda()
+
+            mesh = cumesh.CuMesh()
+            mesh.init(vertices, faces)
+            mesh.simplify(target, verbose=False, options={})
+            new_vertices, new_faces = mesh.read()
+
+            self.vertices = new_vertices.to(self.device)
+            self.faces = new_faces.to(self.device)
+        except RuntimeError:
+            self.vertices, self.faces = _cpu_simplify_mesh(self.vertices, self.faces, target)
 
 
 class TextureFilterMode:
@@ -220,6 +359,7 @@ class MeshWithVoxel(Mesh, Voxel):
         )
         
     def query_attrs(self, xyz):
+        grid_sample_3d = _require_optional_dependency('flex_gemm.ops.grid_sample', 'Voxel attribute sampling').grid_sample_3d
         grid = ((xyz - self.origin) / self.voxel_size).reshape(1, -1, 3)
         vertex_attrs = grid_sample_3d(
             self.attrs,

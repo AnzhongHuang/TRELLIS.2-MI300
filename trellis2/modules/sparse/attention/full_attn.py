@@ -2,11 +2,53 @@ from typing import *
 import torch
 from .. import VarLenTensor
 from .. import config
+import math
 
 
 __all__ = [
     'sparse_scaled_dot_product_attention',
 ]
+
+
+def _dense_attention_fallback(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, backend: str) -> torch.Tensor:
+    q_ = q.permute(1, 0, 2).unsqueeze(0)
+    k_ = k.permute(1, 0, 2).unsqueeze(0)
+    v_ = v.permute(1, 0, 2).unsqueeze(0)
+    if backend == 'sdpa':
+        from torch.nn.functional import scaled_dot_product_attention as sdpa
+        out = sdpa(q_, k_, v_)
+    elif backend == 'naive':
+        scale = 1.0 / math.sqrt(q.shape[-1])
+        attn = torch.softmax(torch.matmul(q_, k_.transpose(-2, -1)) * scale, dim=-1)
+        out = torch.matmul(attn, v_)
+    else:
+        raise ValueError(f"Unsupported fallback attention backend: {backend}")
+    return out.squeeze(0).permute(1, 0, 2).contiguous()
+
+
+def _varlen_attention_fallback(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q_seqlen: List[int],
+    kv_seqlen: List[int],
+    backend: str,
+) -> torch.Tensor:
+    outputs = []
+    q_start = 0
+    kv_start = 0
+    for q_len, kv_len in zip(q_seqlen, kv_seqlen):
+        outputs.append(
+            _dense_attention_fallback(
+                q[q_start:q_start + q_len],
+                k[kv_start:kv_start + kv_len],
+                v[kv_start:kv_start + kv_len],
+                backend,
+            )
+        )
+        q_start += q_len
+        kv_start += kv_len
+    return torch.cat(outputs, dim=0) if outputs else q.new_empty((0, q.shape[1], v.shape[-1]))
 
 
 @overload
@@ -211,6 +253,12 @@ def sparse_scaled_dot_product_attention(*args, **kwargs):
             max_q_seqlen = max(q_seqlen)
             max_kv_seqlen = max(kv_seqlen)
         out = flash_attn_3.flash_attn_varlen_func(q, k, v, cu_seqlens_q, cu_seqlens_kv, max_q_seqlen, max_kv_seqlen)
+    elif config.ATTN in ['sdpa', 'naive']:
+        if num_all_args == 1:
+            q, k, v = qkv.unbind(dim=1)
+        elif num_all_args == 2:
+            k, v = kv.unbind(dim=1)
+        out = _varlen_attention_fallback(q, k, v, q_seqlen, kv_seqlen, config.ATTN)
     else:
         raise ValueError(f"Unknown attention module: {config.ATTN}")
     

@@ -1,6 +1,7 @@
 from typing import *
 import torch
 import math
+import torch.nn.functional as F
 from .. import SparseTensor
 from .. import config
 
@@ -9,6 +10,48 @@ __all__ = [
     'sparse_windowed_scaled_dot_product_self_attention',
     'sparse_windowed_scaled_dot_product_cross_attention',
 ]
+
+
+def _dense_attention_fallback(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, backend: str) -> torch.Tensor:
+    q_ = q.permute(1, 0, 2).unsqueeze(0)
+    k_ = k.permute(1, 0, 2).unsqueeze(0)
+    v_ = v.permute(1, 0, 2).unsqueeze(0)
+    if backend == 'sdpa':
+        out = F.scaled_dot_product_attention(q_, k_, v_)
+    elif backend == 'naive':
+        scale = 1.0 / math.sqrt(q.shape[-1])
+        attn = torch.softmax(torch.matmul(q_, k_.transpose(-2, -1)) * scale, dim=-1)
+        out = torch.matmul(attn, v_)
+    else:
+        raise ValueError(f"Unsupported fallback attention backend: {backend}")
+    return out.squeeze(0).permute(1, 0, 2).contiguous()
+
+
+def _packed_varlen_attention_fallback(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, seq_lens: torch.Tensor, backend: str) -> torch.Tensor:
+    outputs = []
+    start = 0
+    for seq_len in seq_lens.tolist():
+        outputs.append(_dense_attention_fallback(q[start:start + seq_len], k[start:start + seq_len], v[start:start + seq_len], backend))
+        start += seq_len
+    return torch.cat(outputs, dim=0) if outputs else q.new_empty((0, q.shape[1], v.shape[-1]))
+
+
+def _packed_varlen_cross_attention_fallback(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    q_seq_lens: torch.Tensor,
+    kv_seq_lens: torch.Tensor,
+    backend: str,
+) -> torch.Tensor:
+    outputs = []
+    q_start = 0
+    kv_start = 0
+    for q_len, kv_len in zip(q_seq_lens.tolist(), kv_seq_lens.tolist()):
+        k, v = kv[kv_start:kv_start + kv_len].unbind(dim=1)
+        outputs.append(_dense_attention_fallback(q[q_start:q_start + q_len], k, v, backend))
+        q_start += q_len
+        kv_start += kv_len
+    return torch.cat(outputs, dim=0) if outputs else q.new_empty((0, q.shape[1], kv.shape[-1]))
 
 
 def calc_window_partition(
@@ -113,6 +156,9 @@ def sparse_windowed_scaled_dot_product_self_attention(
         if 'flash_attn' not in globals():
             import flash_attn
         out = flash_attn.flash_attn_varlen_qkvpacked_func(qkv_feats, **attn_func_args)  # [M, H, C]
+    elif config.ATTN in ['sdpa', 'naive']:
+        q, k, v = qkv_feats.unbind(dim=1)
+        out = _packed_varlen_attention_fallback(q, k, v, seq_lens, config.ATTN)
 
     out = out[bwd_indices]      # [T, H, C]
 
@@ -184,6 +230,8 @@ def sparse_windowed_scaled_dot_product_cross_attention(
             cu_seqlens_q=q_attn_func_args['cu_seqlens'], cu_seqlens_k=kv_attn_func_args['cu_seqlens'],
             max_seqlen_q=q_attn_func_args['max_seqlen'], max_seqlen_k=kv_attn_func_args['max_seqlen'],
         )  # [M, H, C]
+    elif config.ATTN in ['sdpa', 'naive']:
+        out = _packed_varlen_cross_attention_fallback(q_feats, kv_feats, q_seq_lens, kv_seq_lens, config.ATTN)
 
     out = out[q_bwd_indices]      # [T, H, C]
 

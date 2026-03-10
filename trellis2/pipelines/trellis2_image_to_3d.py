@@ -1,4 +1,5 @@
 from typing import *
+import warnings
 import torch
 import torch.nn as nn
 import numpy as np
@@ -102,7 +103,17 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         pipeline.tex_slat_normalization = args['tex_slat_normalization']
 
         pipeline.image_cond_model = getattr(image_feature_extractor, args['image_cond_model']['name'])(**args['image_cond_model']['args'])
-        pipeline.rembg_model = getattr(rembg, args['rembg_model']['name'])(**args['rembg_model']['args'])
+        try:
+            pipeline.rembg_model = getattr(rembg, args['rembg_model']['name'])(**args['rembg_model']['args'])
+        except Exception as exc:
+            warnings.warn(
+                "Failed to initialize the configured background-removal model. "
+                "Inputs that already contain a non-trivial alpha channel can still run, "
+                "but RGB-only inputs will require a working rembg model.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            pipeline.rembg_model = None
         
         pipeline.low_vram = args.get('low_vram', True)
         pipeline.default_pipeline_type = args.get('default_pipeline_type', '1024_cascade')
@@ -142,6 +153,12 @@ class Trellis2ImageTo3DPipeline(Pipeline):
             output = input
         else:
             input = input.convert('RGB')
+            if self.rembg_model is None:
+                raise RuntimeError(
+                    "Background removal model is unavailable for an RGB-only input. "
+                    "Use an RGBA image with a valid alpha channel, or configure access "
+                    "to the required rembg model."
+                )
             if self.low_vram:
                 self.rembg_model.to(self.device)
             output = self.rembg_model(input)

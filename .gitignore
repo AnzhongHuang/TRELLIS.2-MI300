@@ -205,3 +205,26 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Local inference outputs and scratch data
+/sample.glb
+/sample.mp4
+/*.jpg
+/*.jpeg
+/*.png
+/*.webp
+/tmp/
+/results/
+/outputs/
+/checkpoints/
+
+# Local caches and service state
+.gradio/
+.cache/huggingface/
+.cache/torch/
+.cache/triton/
+.huggingface/
+hf_home/
+
+# Vendored dependency runtime caches
+/third_party/FlexGEMM/autotune_cache.json

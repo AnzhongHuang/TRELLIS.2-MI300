@@ -7,6 +7,17 @@ from ..representations.mesh import Mesh, MeshWithVoxel, MeshWithPbrMaterial, Tex
 import torch.nn.functional as F
 
 
+def _require_optional_dependency(module_name: str, feature: str):
+    try:
+        return __import__(module_name, fromlist=['__name__'])
+    except ImportError as exc:
+        raise RuntimeError(
+            f"{feature} requires optional dependency `{module_name}`. "
+            "PBR rendering is optional on ROCm because the default implementation "
+            "depends on NVIDIA-specific rasterization libraries."
+        ) from exc
+
+
 def cube_to_dir(s, x, y):
     if s == 0:   rx, ry, rz = torch.ones_like(x), -x, -y
     elif s == 1: rx, ry, rz = -torch.ones_like(x), x, -y
@@ -19,7 +30,7 @@ def cube_to_dir(s, x, y):
 
 def latlong_to_cubemap(latlong_map, res):
     if 'dr' not in globals():
-        import nvdiffrast.torch as dr
+        dr = _require_optional_dependency('nvdiffrast.torch', 'PBR rendering')
     cubemap = torch.zeros(6, res[0], res[1], latlong_map.shape[-1], dtype=torch.float32, device='cuda')
     for s in range(6):
         gy, gx = torch.meshgrid(torch.linspace(-1.0 + 1.0 / res[0], 1.0 - 1.0 / res[0], res[0], device='cuda'), 
@@ -43,7 +54,7 @@ class EnvMap:
     def _backend(self):
         if not hasattr(self, '_nvdiffrec_envlight'):
             if 'EnvironmentLight' not in globals():
-                from nvdiffrec_render.light import EnvironmentLight
+                EnvironmentLight = _require_optional_dependency('nvdiffrec_render.light', 'Environment map shading').EnvironmentLight
             cubemap = latlong_to_cubemap(self.image, [512, 512])
             self._nvdiffrec_envlight = EnvironmentLight(cubemap)
             self._nvdiffrec_envlight.build_mips()
@@ -54,7 +65,7 @@ class EnvMap:
     
     def sample(self, directions: torch.Tensor):
         if 'dr' not in globals():
-            import nvdiffrast.torch as dr
+            dr = _require_optional_dependency('nvdiffrast.torch', 'Environment map sampling')
         return dr.texture(
             self._backend.base.unsqueeze(0),
             directions.unsqueeze(0),
@@ -196,7 +207,7 @@ class PbrMeshRenderer:
         """
     def __init__(self, rendering_options={}, device='cuda'):
         if 'dr' not in globals():
-            import nvdiffrast.torch as dr
+            dr = _require_optional_dependency('nvdiffrast.torch', 'PBR rendering')
         
         self.rendering_options = edict({
             "resolution": None,
@@ -238,7 +249,7 @@ class PbrMeshRenderer:
                 roughness (torch.Tensor): [H, W] roughness image
         """
         if 'dr' not in globals():
-            import nvdiffrast.torch as dr
+            dr = _require_optional_dependency('nvdiffrast.torch', 'PBR rendering')
             
         if not isinstance(envmap, dict):
             envmap = {'' : envmap}

@@ -57,26 +57,30 @@ Data processing is streamlined for instant conversions that are fully **renderin
 
 ### Prerequisites
 - **System**: The code is currently tested only on **Linux**.
-- **Hardware**: An NVIDIA GPU with at least 24GB of memory is necessary. The code has been verified on NVIDIA A100 and H100 GPUs.  
+- **Hardware**: NVIDIA GPUs remain the primary target. An experimental ROCm path is also available for AMD GPUs, but some NVIDIA-only rendering and mesh post-processing features are optional or unavailable.  
 - **Software**:   
-  - The [CUDA Toolkit](https://developer.nvidia.com/cuda-toolkit-archive) is needed to compile certain packages. Recommended version is 12.4.  
+  - CUDA users should install the [CUDA Toolkit](https://developer.nvidia.com/cuda-toolkit-archive). Recommended version is 12.4.
+  - ROCm users should install a matching ROCm stack before building extensions.  
   - [Conda](https://docs.anaconda.com/miniconda/install/#quick-command-line-install) is recommended for managing dependencies.  
   - Python version 3.8 or higher is required. 
 
 ### Installation Steps
 1. Clone the repo:
     ```sh
-    git clone -b main https://github.com/microsoft/TRELLIS.2.git --recursive
+    git clone <repo-url>
     cd TRELLIS.2
     ```
+    This private MI300 release is intended to be self-contained for source dependencies, so no extra submodule checkout should be required after cloning.
 
 2. Install the dependencies:
     
     **Before running the following command there are somethings to note:**
     - By adding `--new-env`, a new conda environment named `trellis2` will be created. If you want to use an existing conda environment, please remove this flag.
-    - By default the `trellis2` environment will use pytorch 2.6.0 with CUDA 12.4. If you want to use a different version of CUDA, you can remove the `--new-env` flag and manually install the required dependencies. Refer to [PyTorch](https://pytorch.org/get-started/previous-versions/) for the installation command.
+    - By default the `trellis2` environment will use pytorch 2.6.0 with CUDA 12.4, or ROCm 6.2.4 when `rocminfo` is detected. If you want to use a different runtime version, you can remove the `--new-env` flag and manually install the required dependencies. Refer to [PyTorch](https://pytorch.org/get-started/previous-versions/) for the installation command.
     - If you have multiple CUDA Toolkit versions installed, `CUDA_HOME` should be set to the correct version before running the command. For example, if you have CUDA Toolkit 12.4 and 13.0 installed, you can run `export CUDA_HOME=/usr/local/cuda-12.4` before running the command.
-    - By default, the code uses the `flash-attn` backend for attention. For GPUs do not support `flash-attn` (e.g., NVIDIA V100), you can install `xformers` manually and set the `ATTN_BACKEND` environment variable to `xformers` before running the code. See the [Minimal Example](#minimal-example) for more details.
+    - By default, the code auto-selects the best available attention backend. On ROCm, if `flash-attn` is unavailable or unstable, set `ATTN_BACKEND=sdpa` and `SPARSE_ATTN_BACKEND=sdpa` to use the PyTorch fallback.
+    - ROCm installs should prefer `./setup_rocm.sh`, which installs the CPU/ROCm preview-export fallback stack in addition to the core dependencies and prefers vendored sources under `rocm_ports/` and `third_party/` when they exist.
+    - For a self-contained private MI300 repo, keep the required ROCm sources in the repository. In practice this means keeping `rocm_ports/`, `o-voxel/`, `third_party/FlexGEMM`, and `o-voxel/third_party/eigen` in git, while leaving Hugging Face weights and local outputs out of git.
     - The installation may take a while due to the large number of dependencies. Please be patient. If you encounter any issues, you can try to install the dependencies one by one, specifying one flag at a time.
     - If you encounter any issues during the installation, feel free to open an issue or contact us.
     
@@ -84,6 +88,25 @@ Data processing is streamlined for instant conversions that are fully **renderin
     ```sh
     . ./setup.sh --new-env --basic --flash-attn --nvdiffrast --nvdiffrec --cumesh --o-voxel --flexgemm
     ```
+
+### ROCm Notes
+
+- PyTorch on ROCm still uses the `torch.cuda` API surface, so device moves such as `.cuda()` are expected to work on AMD GPUs.
+- Sparse attention now supports `ATTN_BACKEND=sdpa` and `SPARSE_ATTN_BACKEND=sdpa` as a no-extra-kernel fallback for ROCm environments.
+- `o-voxel` no longer hard-requires `cumesh` and `flex_gemm` at install time. Features such as GLB baking, PBR rendering, and aggressive mesh cleanup will ask for those optional packages only when used.
+- The default ROCm preview/export path now avoids `nvdiffrast` and `CuMesh` by using a software fallback that produces previewable GLB output directly.
+- ROCm installs now use the local `rocm_ports/nvdiffrast` source for `nvdiffrast`, while `CuMesh` continues to use the local `rocm_ports/` build path.
+- With that patch applied, the current ROCm path passes the minimal `nvdiffrast` raster smoke test on `gfx942`, including repeated same-process calls.
+- The current `gfx942` ROCm environment also passes a higher-level export validation through `o_voxel.postprocess.to_glb(...)`, exercising `cumesh`, `nvdiffrast-hip`, `dr.interpolate(...)`, and `flex_gemm.ops.grid_sample.grid_sample_3d(...)` in one path.
+- The current ROCm environment also passes a full single-sample `Trellis2ImageTo3DPipeline` run on `assets/example_image/T.png` using `pipeline_type='512'`, ending in a successfully exported `sample.glb`.
+- If the configured rembg model is gated, RGBA inputs that already contain a meaningful alpha channel can still run without it; RGB-only inputs still require valid access to the rembg model.
+- This private MI300 release vendors `o-voxel/third_party/eigen` directly in the repository, so `pip install -e ./o-voxel` should not require a separate submodule checkout.
+- The provided ROCm helper files are:
+  - `setup_rocm.sh`
+  - `rocm.env.template`
+  - `run_rocm_app.sh`
+  - `run_rocm_texturing_app.sh`
+    By default, `setup_rocm.sh` installs local `rocm_ports/nvdiffrast`, uses vendored `third_party/FlexGEMM`, and leaves ROCm flash-attention disabled unless you explicitly opt in with `INSTALL_FLASH_ATTN=1`.
     The detailed usage of `setup.sh` can be found by running `. ./setup.sh --help`.
     ```sh
     Usage: setup.sh [OPTIONS]
@@ -98,6 +121,23 @@ Data processing is streamlined for instant conversions that are fully **renderin
         --nvdiffrast            Install nvdiffrast
         --nvdiffrec             Install nvdiffrec
     ```
+
+### Private MI300 Repo Checklist
+
+If you are publishing a private MI300-ready fork, the recommended split is:
+
+- Commit to git: `trellis2/`, `o-voxel/`, `rocm_ports/`, ROCm helper scripts, and any vendored third-party source that is required to build or run on MI300.
+- Keep local only: Hugging Face model weights, generated `.glb` and `.mp4` outputs, ad-hoc input images, caches, virtualenvs, and `tmp/`.
+- This private release already vendors `third_party/FlexGEMM` and `o-voxel/third_party/eigen`, so clone-only setup does not require extra source checkouts beyond Hugging Face model downloads.
+- Leave ROCm flash-attention optional unless you have validated a vendored checkout on your target ROCm stack. The default `sdpa` fallback is the safer baseline.
+
+Typical private-repo setup on MI300 looks like:
+
+```sh
+./setup_rocm.sh
+source ./rocm.env.template
+python example.py
+```
 
 ## 📦 Pretrained Weights
 
@@ -119,36 +159,20 @@ Here is an [example](example.py) of how to use the pretrained models for 3D asse
 ```python
 import os
 os.environ['OPENCV_IO_ENABLE_OPENEXR'] = '1'
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"  # Can save GPU memory
-import cv2
-import imageio
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 from PIL import Image
-import torch
 from trellis2.pipelines import Trellis2ImageTo3DPipeline
-from trellis2.utils import render_utils
-from trellis2.renderers import EnvMap
 import o_voxel
 
-# 1. Setup Environment Map
-envmap = EnvMap(torch.tensor(
-    cv2.cvtColor(cv2.imread('assets/hdri/forest.exr', cv2.IMREAD_UNCHANGED), cv2.COLOR_BGR2RGB),
-    dtype=torch.float32, device='cuda'
-))
-
-# 2. Load Pipeline
+# 1. Load Pipeline
 pipeline = Trellis2ImageTo3DPipeline.from_pretrained("microsoft/TRELLIS.2-4B")
 pipeline.cuda()
 
-# 3. Load Image & Run
+# 2. Load Image & Run
 image = Image.open("assets/example_image/T.png")
 mesh = pipeline.run(image)[0]
-mesh.simplify(16777216) # nvdiffrast limit
 
-# 4. Render Video
-video = render_utils.make_pbr_vis_frames(render_utils.render_video(mesh, envmap=envmap))
-imageio.mimsave("sample.mp4", video, fps=15)
-
-# 5. Export to GLB
+# 3. Export to GLB
 glb = o_voxel.postprocess.to_glb(
     vertices            =   mesh.vertices,
     faces               =   mesh.faces,
@@ -168,8 +192,9 @@ glb.export("sample.glb", extension_webp=True)
 ```
 
 Upon execution, the script generates the following files:
- - `sample.mp4`: A video visualizing the generated 3D asset with PBR materials and environmental lighting.
  - `sample.glb`: The extracted PBR-ready 3D asset in GLB format.
+
+If the optional NVIDIA renderer stack is installed, `example.py` will also try to generate `sample.mp4`. On ROCm-only environments, the script skips video rendering and still exports `sample.glb`.
 
 **Note:** The `.glb` file is exported in `OPAQUE` mode by default. Although the alpha channel is preserved within the texture map, it is not active initially. To enable transparency, import the asset into your 3D software and manually connect the texture's alpha channel to the material's opacity or alpha input.
 
@@ -182,9 +207,21 @@ python app.py
 
 Then, you can access the demo at the address shown in the terminal.
 
+For ROCm environments, the recommended launch command is:
+
+```sh
+./run_rocm_app.sh
+```
+
 ### 2. PBR Texture Generation
 
 Please refer to the [example_texturing.py](example_texturing.py) for an example of how to generate PBR textures for a given 3D shape. Also, you can use the [app_texturing.py](app_texturing.py) to run a web demo for PBR texture generation.
+
+For ROCm environments, the recommended launch command is:
+
+```sh
+./run_rocm_texturing_app.sh
+```
 
 
 ## 🏋️ Training
