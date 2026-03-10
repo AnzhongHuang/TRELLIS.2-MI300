@@ -228,3 +228,8 @@ hf_home/
 
 # Vendored dependency runtime caches
 /third_party/FlexGEMM/autotune_cache.json
+
+# ROCm port local build artifacts
+/rocm_ports/**/build/
+/rocm_ports/**/*.egg-info/
+/rocm_ports/**/__pycache__/
